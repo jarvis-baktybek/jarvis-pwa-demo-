@@ -2,13 +2,14 @@
  * JARVIS PWA — minimal Node 20+ secure same-origin backend.
  * Intelligence: existing n8n Dialog webhook (GPT), NOT ElevenLabs Agents.
  * STT: OpenAI /audio/transcriptions. TTS: ElevenLabs /stream.
+ * Sign-in: access code once per device, remembered for a year (signed cookie, survives restarts).
  * This demo is single tenant. Credentials never enter the browser bundle.
  * No request/audio/transcript logs. No transcript persistence.
  */
 import {createServer} from 'node:http';
 import {readFileSync, existsSync, createReadStream, statSync} from 'node:fs';
 import {resolve, extname, sep} from 'node:path';
-import {randomBytes, timingSafeEqual} from 'node:crypto';
+import {randomBytes, timingSafeEqual, createHmac} from 'node:crypto';
 
 const root = resolve(process.cwd(), 'public');
 const envPath = resolve(process.cwd(), '.env');
@@ -45,10 +46,14 @@ if (dialogConfigured) {
   }
 }
 
-const sessions = new Map();
+// 0.6.6: the device is remembered. A sign-in is a signed cookie stored on the phone, not a record in server memory,
+// so it survives Render sleep, restarts and redeploys. The access code is asked once per device (Safari and the
+// home-screen app each count as one device). Changing JARVIS_ACCESS_CODE (or SESSION_SECRET) signs every device out.
 const tickets = new Map();
 const authFails = new Map();
-const TTL = 12*60*60*1000;
+const TTL = 365*24*60*60*1000;
+const REFRESH_AFTER = 30*24*60*60*1000;
+const sessionKey = createHmac('sha256', String(env.SESSION_SECRET || accessCode)).update('jarvis-session-v1').digest();
 const now=()=>Date.now();
 const token=()=>randomBytes(32).toString('base64url');
 function safeEq(a,b){const x=Buffer.from(String(a));const y=Buffer.from(String(b));return x.length===y.length && timingSafeEqual(x,y);}
@@ -58,8 +63,16 @@ function send(res, status, data, extra={}) {
 }
 function fail(res,status,code){send(res,status,{ok:false,error:code});}
 function cookies(req){return Object.fromEntries((req.headers.cookie || '').split(';').map(x=>x.trim().split('=').slice(0,2)).filter(x=>x.length===2));}
-function session(req){const id=cookies(req).jarvis_session;const s=id&&sessions.get(id);if(!s||s.expires<now())return null;return {id,s};}
-function purge(){const t=now(); for(const [k,v] of sessions)if(v.expires<t)sessions.delete(k);for(const [k,v] of tickets)if(v.expires<t)tickets.delete(k);for(const [k,v] of authFails)if(v.expires<t)authFails.delete(k);}
+const sign=body=>createHmac('sha256',sessionKey).update(body).digest('base64url');
+function issueSession(){const exp=now()+TTL;const body='v1.'+exp+'.'+token();return {value:body+'.'+sign(body),exp};}
+function session(req){
+ const raw=String(cookies(req).jarvis_session||'');const m=raw.match(/^(v1\.(\d{13})\.([A-Za-z0-9_-]{43}))\.([A-Za-z0-9_-]{43})$/);
+ if(!m||!safeEq(m[4],sign(m[1])))return null;
+ const expires=Number(m[2]);if(!Number.isSafeInteger(expires)||expires<now())return null;
+ return {id:m[3],s:{expires,tenant:env.JARVIS_TENANT_ID||'jarvis-demo'}};
+}
+function sessionCookie(req,value,maxAgeSec){const https=req.headers['x-forwarded-proto']==='https'||req.socket.encrypted;return `jarvis_session=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${https?'; Secure':''}`;}
+function purge(){const t=now(); for(const [k,v] of tickets)if(v.expires<t)tickets.delete(k);for(const [k,v] of authFails)if(v.expires<t)authFails.delete(k);}
 function originAllowed(req){
   const o=req.headers.origin;
   if(!o)return true; // non-browser fetch; still requires session cookie + PIN
@@ -150,21 +163,25 @@ async function handle(req,res){
  res.setHeader('X-Content-Type-Options','nosniff');
  const url=new URL(req.url,'http://localhost');const path=url.pathname;
  if(req.method==='GET' && path==='/health'){return send(res,200,{ok:true,service:'JARVIS Voice Beta'});}
- if(req.method==='GET' && path==='/api/status')return send(res,200,{ok:true,authorized:!!session(req),demo,ready:demo||(dialogConfigured&&sttConfigured&&voiceConfigured),tenant:env.JARVIS_TENANT_ID||'jarvis-demo'});
+ if(req.method==='GET' && path==='/api/status'){
+   const a=session(req);
+   // Quietly extend a device that is used regularly, so it is never asked again while in use.
+   const extra=a&&a.s.expires-now()<TTL-REFRESH_AFTER?{'Set-Cookie':sessionCookie(req,issueSession().value,TTL/1000)}:{};
+   return send(res,200,{ok:true,authorized:!!a,demo,ready:demo||(dialogConfigured&&sttConfigured&&voiceConfigured),tenant:env.JARVIS_TENANT_ID||'jarvis-demo'},extra);
+ }
  if(path.startsWith('/api/') && !originAllowed(req))return fail(res,403,'cross_origin_rejected');
  if(req.method==='POST'&&path==='/api/login'){
    const k=ip(req),v=authFails.get(k)||{n:0,expires:now()+15*60*1000};
    if(v.n>=8&&v.expires>now())return fail(res,429,'too_many_attempts');
    const {code}=await readJSON(req);
    if(!safeEq(code,accessCode)) {v.n++;authFails.set(k,v);return fail(res,401,'wrong_code');}
-   authFails.delete(k);const id=token();sessions.set(id,{expires:now()+TTL,tenant:env.JARVIS_TENANT_ID||'jarvis-demo'});
-   const https=req.headers['x-forwarded-proto']==='https'||req.socket.encrypted;
-   return send(res,200,{ok:true,authorized:true},{'Set-Cookie':`jarvis_session=${id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${TTL/1000}${https?'; Secure':''}`});
+   authFails.delete(k);
+   return send(res,200,{ok:true,authorized:true},{'Set-Cookie':sessionCookie(req,issueSession().value,TTL/1000)});
  }
  const auth=session(req);
  if(path.startsWith('/api/') && !auth)return fail(res,401,'login_required');
  if(req.method==='POST'&&path==='/api/logout'){
-   sessions.delete(auth.id);return send(res,200,{ok:true},{'Set-Cookie':'jarvis_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'});
+   return send(res,200,{ok:true},{'Set-Cookie':sessionCookie(req,'',0)});
  }
  if(req.method==='POST'&&path==='/api/transcribe'){
    const mime=(req.headers['content-type']||'').split(';')[0].toLowerCase();
